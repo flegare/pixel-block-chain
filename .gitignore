@@ -50,3 +50,7 @@ web/server.crt
 .env.*
 *.sqlite
 *.db
+
+# C port build artifacts
+c/pbc
+*.o
