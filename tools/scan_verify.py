@@ -215,8 +215,33 @@ class ScanVerifyResult:
         return "\n".join(lines)
 
 
+def _try_tile(image, tx, ty, x0, y0, w, h, strict):
+    """Attempt reference verification of one tile rectangle; None if outside."""
+    H, W = image.shape[:2]
+    if x0 < 0 or y0 < 0 or x0 + w > W or y0 + h > H or w <= 0 or h <= 0:
+        return None
+    tile_flat = image[y0:y0 + h, x0:x0 + w].reshape(-1, 3)
+    num_blocks = tile_flat.shape[0] // PIXELS_PER_BLOCK
+    if num_blocks == 0:
+        return None
+    block_results, first_oid = _verify_tile(
+        tile_flat, num_blocks, strict, tx, ty,
+        pixels_per_block=PIXELS_PER_BLOCK, k=1)
+    status = _aggregate_tile_status(block_results)
+    return TileResult(tx=tx, ty=ty, status=status,
+                      block_count=len(block_results),
+                      blocks=block_results, originator_id=first_oid)
+
+
 def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
-    """Blind re-anchoring verify of a (possibly cropped) grid-mode image."""
+    """Blind re-anchoring verify of a (possibly cropped) grid-mode image.
+
+    Interior tiles use the consensus geometry.  Original EDGE tiles (last
+    column/row absorb the remainder, so they are wider/taller) are handled by
+    per-cluster width solving plus candidate rectangles extending to the crop
+    boundary; a wrong candidate fails sync/CRC/genesis and can never yield a
+    false GREEN, so the best-scoring candidate is safe to keep.
+    """
     hits = scan_hits(image)
     geo = solve_geometry(hits)
     result = ScanVerifyResult(geometry=geo, hits=len(hits))
@@ -224,35 +249,56 @@ def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
         return result
 
     H, W = image.shape[:2]
-    # enumerate original tiles whose full rectangle survives inside the crop
-    # (interior tiles have size tile_w x tile_h; original edge tiles may be
-    #  larger — the prototype skips claimed-edge ambiguity by simply testing
-    #  the nominal rectangle; a wrong-size edge tile fails CRC/sync and is
-    #  reported ABSENT, never falsely GREEN.)
-    ty = 0
-    claimed = {(h.tile_x, h.tile_y) for h in hits}
-    tx_max = max(t for t, _ in claimed)
-    ty_max = max(t for _, t in claimed)
+    clusters: Dict[Tuple[int, int], List[Hit]] = defaultdict(list)
+    for h in hits:
+        clusters[(h.tile_x, h.tile_y)].append(h)
+    tx_max = max(t for t, _ in clusters)
+    ty_max = max(t for _, t in clusters)
+
+    def rank(tr):  # prefer verdict-bearing outcomes, then valid blocks
+        if tr is None:
+            return (-1, -1)
+        order = {TileStatus.GREEN: 3, TileStatus.YELLOW: 2,
+                 TileStatus.RED: 1, TileStatus.ABSENT: 0}
+        valid = sum(1 for b in tr.blocks if b.block is not None)
+        return (order[tr.status], valid)
+
     for ty in range(0, ty_max + 1):
         for tx in range(0, tx_max + 1):
             x0 = geo.base_x + tx * geo.tile_w
             y0 = geo.base_y + ty * geo.tile_h
-            x1, y1 = x0 + geo.tile_w, y0 + geo.tile_h
-            if x0 < 0 or y0 < 0 or x1 > W or y1 > H:
-                continue  # tile not fully inside the crop
-            tile_flat = image[y0:y1, x0:x1].reshape(-1, 3)
-            num_blocks = tile_flat.shape[0] // PIXELS_PER_BLOCK
-            if num_blocks == 0:
-                continue
-            block_results, first_oid = _verify_tile(
-                tile_flat, num_blocks, strict, tx, ty,
-                pixels_per_block=PIXELS_PER_BLOCK, k=1)
-            status = _aggregate_tile_status(block_results)
-            result.tiles.append(TileResult(
-                tx=tx, ty=ty, status=status,
-                block_count=len(block_results),
-                blocks=block_results,
-                originator_id=first_oid))
+            candidates = [(x0, y0, geo.tile_w, geo.tile_h)]
+
+            cl = clusters.get((tx, ty))
+            if cl:
+                w_own = _solve_tile_width(cl)
+                if w_own and w_own != geo.tile_w:
+                    # edge-column tile: origin re-derived under its own width
+                    ox = Counter(); oy = Counter()
+                    for h_ in cl:
+                        off = PIXELS_PER_BLOCK * h_.block_index
+                        ox[h_.x - off % w_own] += 1
+                        oy[h_.y - off // w_own] += 1
+                    ex0 = ox.most_common(1)[0][0]
+                    ey0 = oy.most_common(1)[0][0]
+                    candidates.append((ex0, ey0, w_own, geo.tile_h))
+                    candidates.append((ex0, ey0, w_own, H - ey0))
+            # edge-row candidate: tile extends to the bottom of the crop
+            if y0 >= 0 and H - y0 > geo.tile_h:
+                candidates.append((x0, y0, geo.tile_w, H - y0))
+            # edge corner
+            if cl and y0 >= 0:
+                w_own = _solve_tile_width(cl)
+                if w_own and H - y0 > geo.tile_h:
+                    candidates.append((x0, y0, w_own, H - y0))
+
+            best = None
+            for (cx, cy, cw, ch) in candidates:
+                tr = _try_tile(image, tx, ty, cx, cy, cw, ch, strict)
+                if rank(tr) > rank(best):
+                    best = tr
+            if best is not None and rank(best)[1] > 0:
+                result.tiles.append(best)
     return result
 
 
