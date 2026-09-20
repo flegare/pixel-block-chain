@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""
+PBC Scan-Verify — blind grid re-anchoring after cropping (PROTOTYPE).
+
+Idea (F. Légaré, ICIP 2026 week): every grid block already carries a scannable
+sync beacon plus its claimed tile coordinates (tile_x, tile_y) and block index.
+After a non-aligned crop, a scanning verifier can therefore:
+
+  1. row-scan the cropped image for sync beacons (blocks whose 86-pixel run
+     lies inside one image row are readable without any alignment),
+  2. from >=2 hits of the same tile, solve the original tile width w:
+         86*(b2-b1) = (y2-y1)*w + (x2-x1)
+     and the tile origin:  x0 = x - (86*b mod w),  y0 = y - (86*b // w),
+  3. fit the global grid (origin + tile_w/tile_h) by consensus,
+  4. re-run the REFERENCE tile verifier on every fully-surviving tile,
+     using the claimed coordinates for the genesis check,
+  5. return per-tile verdicts + the recovered edit ledger.
+
+The reference implementation (pbc/) is used untouched as the oracle for
+step 4 — this module only rediscovers the geometry.
+
+Trust model: identical to Forest scanning — coordinates are claimed by the
+block and authenticated by the genesis hash binding (oid, tx, ty, ts).
+
+MIT License - Copyright (c) 2026 François Légaré
+"""
+
+import os
+import sys
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from pbc import (PBCBlock, BLOCK_BITS, CHANNELS, PIXELS_PER_BLOCK,
+                 SYNC_PATTERN, SYNC_HAMMING_THRESHOLD, _crc16_ccitt)
+from pbc.decoder import (_verify_tile, _aggregate_tile_status, TileResult,
+                         TileStatus, extract_edit_ledger)
+
+_SYNC_BITS = np.unpackbits(np.frombuffer(SYNC_PATTERN, dtype=np.uint8))  # 48 bits
+
+
+# ---------------------------------------------------------------------------
+# Step 1 — row scan for readable blocks
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Hit:
+    x: int              # pixel column of block start (in the cropped image)
+    y: int              # pixel row
+    tile_x: int         # claimed
+    tile_y: int         # claimed
+    block_index: int
+    originator_id: int
+    sync_dist: int
+
+
+def _row_bits(image: np.ndarray, y: int) -> np.ndarray:
+    """LSB bitstream of row y in channel order R,G,B (k=1)."""
+    return (image[y].reshape(-1) & 1).astype(np.uint8)
+
+
+def scan_hits(image: np.ndarray,
+              hamming: int = SYNC_HAMMING_THRESHOLD) -> List[Hit]:
+    """Find CRC-valid blocks readable inside single rows of the image."""
+    H, W = image.shape[:2]
+    hits: List[Hit] = []
+    if W < PIXELS_PER_BLOCK:
+        return hits
+
+    for y in range(H):
+        bits = _row_bits(image, y)                       # length 3W
+        # candidate block starts: every pixel x with 86 px left in the row
+        max_x = W - PIXELS_PER_BLOCK
+        win = np.lib.stride_tricks.sliding_window_view(bits, 48)[::CHANNELS]
+        dist = (win[:max_x + 1] ^ _SYNC_BITS).sum(axis=1)
+        for x in np.nonzero(dist <= hamming)[0]:
+            block_bits = bits[x * CHANNELS: x * CHANNELS + BLOCK_BITS]
+            raw = np.packbits(block_bits).tobytes()
+            stored_crc = (raw[24] << 8) | raw[25]
+            if _crc16_ccitt(raw[:24]) != stored_crc:
+                continue
+            try:
+                blk = PBCBlock.from_bits(raw)
+            except Exception:
+                continue
+            hits.append(Hit(x=int(x), y=y,
+                            tile_x=blk.tile_x, tile_y=blk.tile_y,
+                            block_index=blk.block_index,
+                            originator_id=blk.originator_id,
+                            sync_dist=int(dist[x])))
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# Steps 2-3 — solve tile geometry from hits
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Geometry:
+    tile_w: int
+    tile_h: int
+    # crop-frame position of the origin of tile (0,0) of the ORIGINAL grid
+    # (may be negative / outside the crop)
+    base_x: int
+    base_y: int
+    votes: int
+
+
+def _solve_tile_width(cluster: List[Hit],
+                      w_min: int = 32, w_max: int = 1024) -> Optional[int]:
+    """Solve 86*db = dy*w + dx over hit pairs of one tile; majority vote."""
+    votes = Counter()
+    n = len(cluster)
+    for i in range(n):
+        for j in range(i + 1, n):
+            a, b = cluster[i], cluster[j]
+            db, dy, dx = (b.block_index - a.block_index,
+                          b.y - a.y, b.x - a.x)
+            if dy == 0:
+                # same tile row: 86*db == dx must hold; no width info
+                continue
+            num = PIXELS_PER_BLOCK * db - dx
+            if num % dy:
+                continue
+            w = num // dy
+            if w_min <= w <= w_max:
+                votes[w] += 1
+    if not votes:
+        return None
+    return votes.most_common(1)[0][0]
+
+
+def solve_geometry(hits: List[Hit]) -> Optional[Geometry]:
+    """Consensus grid geometry from all hits."""
+    clusters: Dict[Tuple[int, int], List[Hit]] = defaultdict(list)
+    for h in hits:
+        clusters[(h.tile_x, h.tile_y)].append(h)
+
+    # 1) tile_w consensus over per-cluster solutions
+    w_votes = Counter()
+    for cl in clusters.values():
+        w = _solve_tile_width(cl)
+        if w:
+            w_votes[w] += len(cl)
+    if not w_votes:
+        return None
+    tile_w = w_votes.most_common(1)[0][0]
+
+    # 2) per-cluster origin under consensus width
+    origins: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    for key, cl in clusters.items():
+        ox = Counter(); oy = Counter()
+        for h in cl:
+            off = PIXELS_PER_BLOCK * h.block_index
+            ox[h.x - off % tile_w] += 1
+            oy[h.y - off // tile_w] += 1
+        origins[key] = (ox.most_common(1)[0][0], oy.most_common(1)[0][0])
+
+    # 3) tile_h from vertical spacing between rows of tiles
+    h_votes = Counter()
+    for (tx, ty), (x0, y0) in origins.items():
+        for (tx2, ty2), (x2, y2) in origins.items():
+            if tx2 == tx and ty2 > ty:
+                d = y2 - y0
+                if d % (ty2 - ty) == 0 and d > 0:
+                    h_votes[d // (ty2 - ty)] += 1
+    tile_h = h_votes.most_common(1)[0][0] if h_votes else tile_w
+
+    # 4) global base (origin of tile (0,0)) by consensus
+    bx = Counter(); by = Counter()
+    for (tx, ty), (x0, y0) in origins.items():
+        bx[x0 - tx * tile_w] += 1
+        by[y0 - ty * tile_h] += 1
+    base_x = bx.most_common(1)[0][0]
+    base_y = by.most_common(1)[0][0]
+    votes = sum(len(c) for c in clusters.values())
+    return Geometry(tile_w=tile_w, tile_h=tile_h,
+                    base_x=base_x, base_y=base_y, votes=votes)
+
+
+# ---------------------------------------------------------------------------
+# Steps 4-5 — re-verify surviving tiles with the reference verifier
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ScanVerifyResult:
+    geometry: Optional[Geometry]
+    tiles: List[TileResult] = field(default_factory=list)
+    hits: int = 0
+
+    @property
+    def counts(self):
+        c = Counter(t.status for t in self.tiles)
+        return {s: c.get(s, 0) for s in TileStatus}
+
+    def summary(self) -> str:
+        if self.geometry is None:
+            return "SCAN-VERIFY: no geometry recovered (no readable blocks)."
+        g = self.geometry
+        c = self.counts
+        lines = [
+            "PBC Scan-Verify Report (blind re-anchoring)",
+            "=" * 50,
+            f"Beacon hits          : {self.hits}",
+            f"Recovered geometry   : tile {g.tile_w}x{g.tile_h}, "
+            f"grid base at ({g.base_x},{g.base_y}) in crop frame",
+            f"Whole tiles in crop  : {len(self.tiles)}",
+            f"  GREEN  {c[TileStatus.GREEN]:>4}   YELLOW {c[TileStatus.YELLOW]:>4}   "
+            f"RED {c[TileStatus.RED]:>4}   ABSENT {c[TileStatus.ABSENT]:>4}",
+        ]
+        return "\n".join(lines)
+
+
+def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
+    """Blind re-anchoring verify of a (possibly cropped) grid-mode image."""
+    hits = scan_hits(image)
+    geo = solve_geometry(hits)
+    result = ScanVerifyResult(geometry=geo, hits=len(hits))
+    if geo is None:
+        return result
+
+    H, W = image.shape[:2]
+    # enumerate original tiles whose full rectangle survives inside the crop
+    # (interior tiles have size tile_w x tile_h; original edge tiles may be
+    #  larger — the prototype skips claimed-edge ambiguity by simply testing
+    #  the nominal rectangle; a wrong-size edge tile fails CRC/sync and is
+    #  reported ABSENT, never falsely GREEN.)
+    ty = 0
+    claimed = {(h.tile_x, h.tile_y) for h in hits}
+    tx_max = max(t for t, _ in claimed)
+    ty_max = max(t for _, t in claimed)
+    for ty in range(0, ty_max + 1):
+        for tx in range(0, tx_max + 1):
+            x0 = geo.base_x + tx * geo.tile_w
+            y0 = geo.base_y + ty * geo.tile_h
+            x1, y1 = x0 + geo.tile_w, y0 + geo.tile_h
+            if x0 < 0 or y0 < 0 or x1 > W or y1 > H:
+                continue  # tile not fully inside the crop
+            tile_flat = image[y0:y1, x0:x1].reshape(-1, 3)
+            num_blocks = tile_flat.shape[0] // PIXELS_PER_BLOCK
+            if num_blocks == 0:
+                continue
+            block_results, first_oid = _verify_tile(
+                tile_flat, num_blocks, strict, tx, ty,
+                pixels_per_block=PIXELS_PER_BLOCK, k=1)
+            status = _aggregate_tile_status(block_results)
+            result.tiles.append(TileResult(
+                tx=tx, ty=ty, status=status,
+                block_count=len(block_results),
+                blocks=block_results,
+                originator_id=first_oid))
+    return result
+
+
+if __name__ == "__main__":
+    from PIL import Image as _I
+    img = np.array(_I.open(sys.argv[1]).convert("RGB"))
+    r = scan_verify(img)
+    print(r.summary())
