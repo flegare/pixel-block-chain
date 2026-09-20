@@ -212,6 +212,12 @@ class ScanVerifyResult:
             f"  GREEN  {c[TileStatus.GREEN]:>4}   YELLOW {c[TileStatus.YELLOW]:>4}   "
             f"RED {c[TileStatus.RED]:>4}   ABSENT {c[TileStatus.ABSENT]:>4}",
         ]
+        oids = {t.originator_id for t in self.tiles if t.originator_id}
+        if len(oids) > 1:
+            lines.append(
+                f"  WARNING: {len(oids)} distinct originators across tiles "
+                f"({', '.join(f'0x{o:08X}' for o in sorted(oids))}) — "
+                f"possible cross-image collage; inspect per-tile provenance.")
         return "\n".join(lines)
 
 
