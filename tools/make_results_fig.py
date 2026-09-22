@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import matplotlib
 matplotlib.use('Agg')
+matplotlib.rcParams['pdf.fonttype'] = 42
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 
@@ -71,15 +72,15 @@ def main():
     for t in r_scan.tiles:
         if t.status == TileStatus.YELLOW:
             e = extract_edit_ledger(t)[-1]
-            ledger_txt = (f"recovered ledger, tile ({t.tx},{t.ty}): "
+            ledger_txt = (f"recovered ledger, tile ({t.tx},{t.ty}):\n"
                           f"{e.opcode_name} by 0x{e.originator_id:08X}")
             break
 
-    fig, axes = plt.subplots(1, 3, figsize=(7.1, 2.55))
-    plt.subplots_adjust(wspace=0.04, left=0.005, right=0.995, top=0.90, bottom=0.14)
+    fig, axes = plt.subplots(1, 3, figsize=(7.1, 2.95))
+    plt.subplots_adjust(wspace=0.04, left=0.005, right=0.995, top=0.84, bottom=0.16)
 
     axes[0].imshow(crop)
-    axes[0].set_title('(a) cropped input (65% removed)', fontsize=8.5)
+    axes[0].set_title('(a) cropped input\n(65% removed)', fontsize=11)
 
     # (b) standard verify: overlay its own grid, colored by verdict (all ABSENT)
     axes[1].imshow(crop)
@@ -89,8 +90,8 @@ def main():
         axes[1].add_patch(Rectangle((t.tx*bw, t.ty*bh), bw, bh,
                           facecolor=COL[t.status], alpha=0.55,
                           edgecolor='white', lw=0.6))
-    axes[1].set_title(f'(b) standard verify: {g.green_count} recovered',
-                      fontsize=8.5)
+    axes[1].set_title(f'(b) standard verify:\n{g.green_count} recovered',
+                      fontsize=11)
 
     # (c) scan-verify: overlay recovered original tiles at re-anchored positions
     axes[2].imshow(crop)
@@ -104,13 +105,13 @@ def main():
         lab = {TileStatus.GREEN: 'G', TileStatus.YELLOW: 'Y',
                TileStatus.RED: 'R', TileStatus.ABSENT: 'A'}[t.status]
         axes[2].text(rx + geo.tile_w/2, ry + geo.tile_h/2, lab,
-                     color='white', fontsize=8, weight='bold',
+                     color='white', fontsize=10.5, weight='bold',
                      ha='center', va='center')
     n_ok = sum(1 for t in r_scan.tiles
                if t.status in (TileStatus.GREEN, TileStatus.YELLOW))
-    axes[2].set_title(f'(c) blind re-anchoring: {n_ok} recovered', fontsize=8.5)
+    axes[2].set_title(f'(c) blind re-anchoring:\n{n_ok} recovered', fontsize=11)
     if ledger_txt:
-        axes[2].text(cw/2, ch*1.13, ledger_txt, fontsize=7,
+        axes[2].text(cw/2, ch*1.13, ledger_txt, fontsize=10.5,
                      ha='center', va='top', family='monospace')
 
     for ax in axes:

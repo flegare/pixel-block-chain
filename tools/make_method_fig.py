@@ -12,6 +12,7 @@ import argparse
 
 import matplotlib
 matplotlib.use('Agg')
+matplotlib.rcParams['pdf.fonttype'] = 42
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 import numpy as np
@@ -35,8 +36,8 @@ def main():
     ap.add_argument('--out', default='fig_method.pdf')
     args = ap.parse_args()
 
-    fig, axes = plt.subplots(1, 3, figsize=(7.4, 2.5))
-    plt.subplots_adjust(wspace=0.10, left=0.01, right=0.99, top=0.86, bottom=0.20)
+    fig, axes = plt.subplots(1, 3, figsize=(7.4, 3.25))
+    plt.subplots_adjust(wspace=0.14, left=0.02, right=0.98, top=0.88, bottom=0.26)
     titles = ['(a) protected image', r'(b) crop $\rightarrow$ beacon scan',
               '(c) re-anchored verification']
 
@@ -45,9 +46,9 @@ def main():
     tw, th = grid(ax, 0.05, 0.28, 0.9, 0.62, 5, 4, BLUE, EDGE)
     ax.add_patch(Rectangle((0.05 + tw, 0.28 + 2*th), tw, th,
                            facecolor='#B8D4EE', edgecolor=EDGE, lw=1.2))
-    ax.annotate('record: [sync | $t_x,t_y$ | $b$ | CRC | chain]',
+    ax.annotate('record:\n[sync | $t_x,t_y$ | $b$ |\nCRC | chain]',
                 xy=(0.05 + 1.5*tw, 0.28 + 2.5*th), xytext=(0.5, 0.10),
-                fontsize=7.5, ha='center',
+                fontsize=10.5, ha='center',
                 arrowprops=dict(arrowstyle='->', lw=0.8))
 
     # ---- (b) crop over dashed grid + scattered hits
@@ -62,8 +63,8 @@ def main():
                cy0 + rng.uniform(0.06, 0.94, 26) * ch,
                s=9, marker='D', color=RED_DOT, zorder=5)
     ax.text(0.5, 0.10, 'records readable at any offset;\n'
-            r'$86\,\Delta b = \Delta y\,w + \Delta x$ solves $w$, '
-            'votes fix the grid', fontsize=7.2, ha='center', va='center')
+            r'$86\,\Delta b = \Delta y\,w + \Delta x$ solves $w$,'
+            '\nvotes fix the grid', fontsize=10.5, ha='center', va='center')
 
     # ---- (c) re-anchored verdicts
     ax = axes[2]
@@ -83,17 +84,18 @@ def main():
                              facecolor=fc, edgecolor='white', lw=1.2))
                 ax.text(x0 + (i+.5)*tw, y0 + (j+.5)*th,
                         'Y' if (i, j) == (2, 1) else 'G', color='white',
-                        fontsize=8, weight='bold', ha='center', va='center')
-    ax.text(0.5, 0.10, 'whole tiles: verdicts + edit ledger recovered;\n'
-            'partial tiles (hatched): at most a chain prefix',
-            fontsize=7.2, ha='center', va='center')
+                        fontsize=10.5, weight='bold', ha='center', va='center')
+    ax.text(0.5, 0.10, 'whole tiles: verdicts +\nedit ledger recovered;\n'
+            'partial tiles (hatched):\nat most a chain prefix',
+            fontsize=10.5, ha='center', va='center')
 
     for ax, t in zip(axes, titles):
         ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.axis('off')
-        ax.set_title(t, fontsize=9)
+        ax.set_title(t, fontsize=12)
 
-    plt.savefig(args.out)
-    plt.savefig(args.out.replace('.pdf', '.png'), dpi=170)
+    plt.savefig(args.out, bbox_inches='tight')
+    plt.savefig(args.out.replace('.pdf', '.png'), dpi=170,
+                bbox_inches='tight')
     print(f"saved {args.out}")
 
 
