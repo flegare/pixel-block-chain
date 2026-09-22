@@ -62,7 +62,7 @@ def main():
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     rows_csv = []
-    tot_gt = tot_scan = tot_std = geo_fail = 0
+    tot_gt = tot_scan = tot_std = geo_fail = tot_confl = 0
     t_scan = 0.0
     n_crops = 0
 
@@ -98,6 +98,7 @@ def main():
             t_scan += time.time() - t0
             n_crops += 1
             green = sum(1 for t in r.tiles if t.status == TileStatus.GREEN)
+            tot_confl += len(r.conflicts)
             if gt > 0 and r.geometry is None:
                 geo_fail += 1
             gt_s += gt; scan_s += green; std_s += std
@@ -118,7 +119,7 @@ def main():
     pct = 100 * tot_scan / tot_gt if tot_gt else float('nan')
     print(f"TOTAL  images={len(rows_csv)}  crops={n_crops}  "
           f"GT={tot_gt}  standard={tot_std}  scan={tot_scan}  ({pct:.1f}%)")
-    print(f"geometry failures: {geo_fail}   "
+    print(f"geometry failures: {geo_fail}   false anchor conflicts: {tot_confl}   "
           f"mean scan_verify time: {1000*t_scan/max(1,n_crops):.0f} ms/crop")
     print(f"CSV: {args.out}")
 

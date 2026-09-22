@@ -191,11 +191,36 @@ class ScanVerifyResult:
     geometry: Optional[Geometry]
     tiles: List[TileResult] = field(default_factory=list)
     hits: int = 0
+    # claimed-coordinate clusters whose solved origin contradicts the
+    # consensus grid: [(tile_x, tile_y, n_hits)].  Any readable anchor that
+    # loses the geometry vote lands here instead of being silently dropped.
+    conflicts: List[Tuple[int, int, int]] = field(default_factory=list)
 
     @property
     def counts(self):
         c = Counter(t.status for t in self.tiles)
         return {s: c.get(s, 0) for s in TileStatus}
+
+    def capture_roots(self) -> Dict[Tuple[int, int], List[Tuple[int, int]]]:
+        """Capture identity (originator_id, ts_delta) of block 0, per GREEN tile.
+
+        Every tile of a single capture shares one (oid, ts) root by
+        construction. Compliant edits either re-encode the tile under the
+        editor's identity with a genesis chained to the prior content
+        (-> YELLOW, never GREEN) or append ledger entries on top of the
+        original root. Therefore two GREEN tiles with distinct roots cannot
+        arise from any legitimate single-image history: they indicate a
+        collage of independently captured content.
+        """
+        roots: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
+        for t in self.tiles:
+            if t.status != TileStatus.GREEN or not t.blocks:
+                continue
+            b0 = t.blocks[0].block
+            if b0 is None:
+                continue
+            roots[(b0.originator_id, b0.timestamp_delta)].append((t.tx, t.ty))
+        return dict(roots)
 
     def summary(self) -> str:
         if self.geometry is None:
@@ -212,12 +237,28 @@ class ScanVerifyResult:
             f"  GREEN  {c[TileStatus.GREEN]:>4}   YELLOW {c[TileStatus.YELLOW]:>4}   "
             f"RED {c[TileStatus.RED]:>4}   ABSENT {c[TileStatus.ABSENT]:>4}",
         ]
-        oids = {t.originator_id for t in self.tiles if t.originator_id}
-        if len(oids) > 1:
+        if self.conflicts:
+            det = ", ".join(f"({tx},{ty})x{n}" for tx, ty, n in self.conflicts)
             lines.append(
-                f"  WARNING: {len(oids)} distinct originators across tiles "
-                f"({', '.join(f'0x{o:08X}' for o in sorted(oids))}) — "
-                f"possible cross-image collage; inspect per-tile provenance.")
+                f"  GEOMETRY CONFLICT: {len(self.conflicts)} anchor "
+                f"cluster(s) inconsistent with the consensus grid [{det}] "
+                f"— possible rearrangement or collage; the fragment does "
+                f"NOT verify clean.")
+        roots = self.capture_roots()
+        if len(roots) > 1:
+            det = "; ".join(
+                f"0x{oid:08X}/ts{ts}: tiles {tiles}"
+                for (oid, ts), tiles in sorted(roots.items()))
+            lines.append(
+                f"  COLLAGE ALERT: {len(roots)} distinct capture roots "
+                f"among GREEN tiles ({det}). A legitimate edit re-encodes "
+                f"(YELLOW) or extends the original root; two GREEN capture "
+                f"identities cannot come from one capture.")
+        oids = {t.originator_id for t in self.tiles if t.originator_id}
+        if len(oids) > 1 and len(roots) <= 1:
+            lines.append(
+                f"  note: {len(oids)} originators across tiles "
+                f"(edit history present — see per-tile ledgers).")
         return "\n".join(lines)
 
 
@@ -305,6 +346,45 @@ def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
                     best = tr
             if best is not None and rank(best)[1] > 0:
                 result.tiles.append(best)
+
+    # Conflicting-anchor audit: any claimed-coordinate cluster whose solved
+    # origin contradicts the consensus grid is surfaced, never dropped.
+    # Three locks keep this free of edge-tile modulus artifacts:
+    #   1. at least two anchors — a single readable record cannot establish
+    #      a displaced origin (and trivially self-confirms);
+    #   2. the anchors must AGREE on the displaced origin (concordant
+    #      votes) — wrong-modulus origins from non-uniform edge tiles
+    #      disagree across record indices;
+    #   3. the rectangle at that origin must verify AND its records must
+    #      themselves claim the cluster's coordinates — a genuinely
+    #      displaced anchor is a real tile; a neighboring tile claims its
+    #      own coordinates and is rejected.
+    for (tx, ty), cl in clusters.items():
+        if len(cl) < 2:
+            continue                      # lock 1
+        w_cl = _solve_tile_width(cl) or geo.tile_w
+        ox = Counter(); oy = Counter()
+        for h_ in cl:
+            off = PIXELS_PER_BLOCK * h_.block_index
+            ox[h_.x - off % w_cl] += 1
+            oy[h_.y - off // w_cl] += 1
+        (x0, nx), = ox.most_common(1)
+        (y0, ny), = oy.most_common(1)
+        if nx < 2 or ny < 2:
+            continue                      # lock 2
+        if (x0 == geo.base_x + tx * geo.tile_w and
+                y0 == geo.base_y + ty * geo.tile_h):
+            continue                      # consistent with the grid
+        confirmed = False
+        for (cw, ch) in ((w_cl, geo.tile_h), (w_cl, H - y0)):
+            tr = _try_tile(image, tx, ty, x0, y0, cw, ch, strict)
+            if tr is not None and tr.status != TileStatus.ABSENT and \
+                    any(b.block is not None and b.block.tile_x == tx and
+                        b.block.tile_y == ty for b in tr.blocks):
+                confirmed = True
+                break
+        if confirmed:
+            result.conflicts.append((tx, ty, len(cl)))
     return result
 
 
