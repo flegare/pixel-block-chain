@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from pbc import (PBCBlock, BLOCK_BITS, CHANNELS, PIXELS_PER_BLOCK,
                  SYNC_PATTERN, SYNC_HAMMING_THRESHOLD, _crc16_ccitt)
-from pbc.decoder import (_verify_tile, _aggregate_tile_status, TileResult,
+from pbc.decoder import (_verify_tile, _aggregate_tile_status, TileResult, BlockStatus,
                          TileStatus, extract_edit_ledger)
 
 _SYNC_BITS = np.unpackbits(np.frombuffer(SYNC_PATTERN, dtype=np.uint8))  # 48 bits
@@ -195,7 +195,9 @@ class ScanVerifyResult:
     # consensus grid: [(tile_x, tile_y, n_hits)].  Any readable anchor that
     # loses the geometry vote lands here instead of being silently dropped.
     conflicts: List[Tuple[int, int, int]] = field(default_factory=list)
-
+    # tiles whose re-anchoring candidates disagreed: [(tx, ty, [statuses])];
+    # the worst verdict was kept.
+    divergent: List[Tuple[int, int, List[str]]] = field(default_factory=list)
     @property
     def counts(self):
         c = Counter(t.status for t in self.tiles)
@@ -244,6 +246,12 @@ class ScanVerifyResult:
                 f"cluster(s) inconsistent with the consensus grid [{det}] "
                 f"— possible rearrangement or collage; the fragment does "
                 f"NOT verify clean.")
+        if self.divergent:
+            det = ", ".join(f"({tx},{ty}):{'/'.join(st)}"
+                            for tx, ty, st in self.divergent)
+            lines.append(
+                f"  note: re-anchoring candidates disagreed on "
+                f"{len(self.divergent)} tile(s) [{det}]; worst verdict kept.")
         roots = self.capture_roots()
         if len(roots) > 1:
             det = "; ".join(
@@ -280,6 +288,27 @@ def _try_tile(image, tx, ty, x0, y0, w, h, strict):
                       blocks=block_results, originator_id=first_oid)
 
 
+def _trim_foreign(tr, tx, ty, n_min):
+    """Drop, from the first CRC-valid block at index >= n_min that claims
+    another tile, that block and all after it; recompute the status."""
+    cut = None
+    for i, b in enumerate(tr.blocks):
+        # RED blocks are never cut: garbled coordinates are what a
+        # tampered block looks like; only CRC-valid foreign blocks are.
+        if i >= n_min and b.block is not None and \
+                b.status != BlockStatus.RED and \
+                (b.block.tile_x, b.block.tile_y) != (tx, ty):
+            cut = i
+            break
+    if cut is None:
+        return tr
+    blocks = tr.blocks[:cut]
+    return TileResult(tx=tr.tx, ty=tr.ty,
+                      status=_aggregate_tile_status(blocks),
+                      block_count=len(blocks), blocks=blocks,
+                      originator_id=tr.originator_id)
+
+
 def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
     """Blind re-anchoring verify of a (possibly cropped) grid-mode image.
 
@@ -310,15 +339,18 @@ def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
         valid = sum(1 for b in tr.blocks if b.block is not None)
         return (order[tr.status], valid)
 
+    severity = {TileStatus.GREEN: 0, TileStatus.YELLOW: 1,
+                TileStatus.RED: 2, TileStatus.ABSENT: -1}
+
     for ty in range(0, ty_max + 1):
         for tx in range(0, tx_max + 1):
             x0 = geo.base_x + tx * geo.tile_w
             y0 = geo.base_y + ty * geo.tile_h
-            candidates = [(x0, y0, geo.tile_w, geo.tile_h)]
-
             cl = clusters.get((tx, ty))
+            w_own = _solve_tile_width(cl) if cl else None
+
+            candidates = [(x0, y0, geo.tile_w, geo.tile_h)]
             if cl:
-                w_own = _solve_tile_width(cl)
                 if w_own and w_own != geo.tile_w:
                     # edge-column tile: origin re-derived under its own width
                     ox = Counter(); oy = Counter()
@@ -335,17 +367,45 @@ def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
                 candidates.append((x0, y0, geo.tile_w, H - y0))
             # edge corner
             if cl and y0 >= 0:
-                w_own = _solve_tile_width(cl)
                 if w_own and H - y0 > geo.tile_h:
                     candidates.append((x0, y0, w_own, H - y0))
 
-            best = None
-            for (cx, cy, cw, ch) in candidates:
-                tr = _try_tile(image, tx, ty, cx, cy, cw, ch, strict)
-                if rank(tr) > rank(best):
-                    best = tr
-            if best is not None and rank(best)[1] > 0:
-                result.tiles.append(best)
+            # A1: candidates that bear a verdict (at least one CRC-valid
+            # block) may disagree, e.g. a truncated prefix of an edge tile
+            # reads GREEN while the full edge rectangle reads RED.  The
+            # worst verdict wins (RED > YELLOW > GREEN); a candidate that
+            # bears no verdict is ignored.  Ties: most CRC-valid blocks.
+            scored = []
+            for rc in candidates:
+                tr = _try_tile(image, tx, ty, *rc, strict)
+                if tr is not None and rank(tr)[1] > 0:
+                    scored.append((tr, rc))
+            if scored:
+                # Candidates sharing origin and width differ only in height
+                # (prefix vs full tile): their disagreement is real, worst
+                # verdict wins.  A different origin/width is a different
+                # geometry hypothesis, and a wrong one can read RED by
+                # misalignment (sync survives on the first row, payload does
+                # not), so hypotheses compete on CRC-valid blocks first.
+                def group_valid(g):
+                    return max(rank(t)[1] for t, r_ in scored
+                               if r_[:3] == g)
+                g_best = max({r_[:3] for _, r_ in scored}, key=group_valid)
+                scored = [(t, r_) for t, r_ in scored if r_[:3] == g_best]
+                # A taller rectangle also reads the pixels below the tile,
+                # where the next tile row starts: those blocks claim another
+                # tile and must not colour this one (false YELLOW).  Blocks
+                # past the shortest rectangle that claim a different tile
+                # are cut.
+                n_min = min(t.block_count for t, _ in scored)
+                scored = [(_trim_foreign(t, tx, ty, n_min), r_)
+                          for t, r_ in scored]
+                tr, rc = max(scored, key=lambda tc: (severity[tc[0].status],
+                                                     rank(tc[0])[1]))
+                if len({t.status for t, _ in scored}) > 1:
+                    result.divergent.append(
+                        (tx, ty, sorted({t.status.name for t, _ in scored})))
+                result.tiles.append(tr)
 
     # Conflicting-anchor audit: any claimed-coordinate cluster whose solved
     # origin contradicts the consensus grid is surfaced, never dropped.
