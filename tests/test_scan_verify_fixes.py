@@ -83,3 +83,33 @@ def test_nonsquare_multirow_tiles_still_recovered():
     r = scan_verify(enc[:, 13:700])
     assert len(r.tiles) == 8 and all(t.status == TileStatus.GREEN for t in r.tiles)
     assert not r.height_unverified
+
+
+def test_prefix_edge_column_cut_by_crop_bottom_is_marked_incomplete():
+    # W=1030 -> 8 columns, last one 134 wide; crop bottom cuts tile row 5.
+    W, H = 1030, 768
+    enc = _enc(W, H, seed=1)
+    assert compute_grid(W, H) == (8, 6, 128, 128)
+    r = scan_verify(enc[3:700, 13:])
+    st = {(t.tx, t.ty): t.status for t in r.tiles}
+    # colour unchanged (GREEN on the blocks read) ...
+    assert st[(7, 5)] == TileStatus.GREEN
+    # ... but flagged as covering a prefix only
+    assert (7, 5) in r.incomplete
+    assert "INCOMPLETE" in r.summary()
+    # complete tiles are not flagged
+    assert (7, 4) not in r.incomplete and (1, 4) not in r.incomplete
+
+
+def test_prefix_whole_image_has_no_incomplete_tile():
+    W, H = 1030, 768
+    enc = _enc(W, H, seed=1)
+    r = scan_verify(enc[3:, 13:])
+    assert not r.incomplete
+    assert all(t.status == TileStatus.GREEN for t in r.tiles)
+
+
+
+def test_prefix_complete_nonsquare_multirow_has_no_incomplete():
+    enc = _enc(1024, 200, seed=3)
+    assert not scan_verify(enc[:, 13:700]).incomplete

@@ -38,7 +38,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pbc import (PBCBlock, BLOCK_BITS, CHANNELS, PIXELS_PER_BLOCK,
                  SYNC_PATTERN, SYNC_HAMMING_THRESHOLD, _crc16_ccitt)
 from pbc.decoder import (_verify_tile, _aggregate_tile_status, TileResult, BlockStatus,
-                         TileStatus, extract_edit_ledger)
+                         TileStatus, extract_edit_ledger,
+                         _extract_block_at)
 
 _SYNC_BITS = np.unpackbits(np.frombuffer(SYNC_PATTERN, dtype=np.uint8))  # 48 bits
 
@@ -208,6 +209,11 @@ class ScanVerifyResult:
     # be established and the candidate heights disagree: [(tx, ty, reason)].
     height_unverified: List[Tuple[int, int]] = field(default_factory=list)
     no_verdict: List[Tuple[int, int, str]] = field(default_factory=list)
+    # tiles reported with the verdict of a PREFIX of the tile only:
+    # {(tx, ty): reason}.  The colour of the verdict is unchanged; a GREEN
+    # here certifies the blocks read, not the whole tile.
+    incomplete: Dict[Tuple[int, int], str] = field(default_factory=dict)
+
     @property
     def counts(self):
         c = Counter(t.status for t in self.tiles)
@@ -256,6 +262,15 @@ class ScanVerifyResult:
                 f"cluster(s) inconsistent with the consensus grid [{det}] "
                 f"— possible rearrangement or collage; the fragment does "
                 f"NOT verify clean.")
+        if self.incomplete:
+            n_inc_g = sum(1 for t in self.tiles
+                          if (t.tx, t.ty) in self.incomplete
+                          and t.status == TileStatus.GREEN)
+            det = ", ".join(f"({tx},{ty})" for tx, ty in sorted(self.incomplete))
+            lines.append(
+                f"  INCOMPLETE TILES: {len(self.incomplete)} tile(s) "
+                f"[{det}] verified on a prefix only ({n_inc_g} GREEN): "
+                f"the verdict covers the blocks read, not the whole tile.")
         if self.height_unverified:
             det = ", ".join(f"({tx},{ty})" for tx, ty in self.height_unverified)
             lines.append(
@@ -328,6 +343,39 @@ def _trim_foreign(tr, tx, ty, n_min):
                       status=_aggregate_tile_status(blocks),
                       block_count=len(blocks), blocks=blocks,
                       originator_id=tr.originator_id)
+
+
+def _incomplete_reason(image, tr, rect, geo) -> Optional[str]:
+    """Prove, when possible, that `rect` covers only a prefix of the tile.
+
+    Two proofs: (a) the rectangle is shorter than the nominal tile height
+    (every original tile is at least tile_h tall); (b) the block that would
+    follow the last block read is readable inside the crop, CRC-valid, and
+    claims this tile and the next chain index.  Not provable (so not
+    flagged): a rectangle that stops exactly at the crop's bottom edge and
+    is at least tile_h tall.
+    """
+    cx, cy, cw, ch = rect
+    H = image.shape[0]
+    if geo.tile_h_known and ch < geo.tile_h:
+        return f"rectangle {cw}x{ch} shorter than nominal tile height {geo.tile_h}"
+    n = tr.block_count
+    need = -(-(n + 1) * PIXELS_PER_BLOCK // cw)         # rows to hold block n
+    if cy + need > H or need <= 0:
+        return None
+    flat = image[cy:cy + need, cx:cx + cw].reshape(-1, 3)
+    if flat.shape[0] < (n + 1) * PIXELS_PER_BLOCK:
+        return None
+    raw = _extract_block_at(flat, n * PIXELS_PER_BLOCK)
+    if len(raw) < 26 or _crc16_ccitt(raw[:24]) != ((raw[24] << 8) | raw[25]):
+        return None
+    try:
+        blk = PBCBlock.from_bits(raw)
+    except Exception:
+        return None
+    if (blk.tile_x, blk.tile_y, blk.block_index) == (tr.tx, tr.ty, n):
+        return f"chain continues below the rectangle (block {n} readable)"
+    return None
 
 
 def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
@@ -462,6 +510,9 @@ def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
                     result.divergent.append(
                         (tx, ty, sorted({t.status.name for t, _ in scored})))
                 result.tiles.append(tr)
+                why = _incomplete_reason(image, tr, rc, geo)
+                if why:
+                    result.incomplete[(tx, ty)] = why
 
     # Conflicting-anchor audit: any claimed-coordinate cluster whose solved
     # origin contradicts the consensus grid is surfaced, never dropped.
