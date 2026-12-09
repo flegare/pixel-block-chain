@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from pbc import (PBCBlock, BLOCK_BITS, CHANNELS, PIXELS_PER_BLOCK,
                  SYNC_PATTERN, SYNC_HAMMING_THRESHOLD, _crc16_ccitt)
-from pbc.decoder import (_verify_tile, _aggregate_tile_status, TileResult, BlockStatus,
+from pbc.decoder import (_verify_tile, _aggregate_tile_status, TileResult,
                          TileStatus, extract_edit_ledger,
                          _extract_block_at)
 
@@ -205,10 +205,9 @@ class ScanVerifyResult:
     # tiles whose re-anchoring candidates disagreed: [(tx, ty, [statuses])];
     # the worst verdict was kept.
     divergent: List[Tuple[int, int, List[str]]] = field(default_factory=list)
-    # tiles for which NO verdict is given because the tile height could not
-    # be established and the candidate heights disagree: [(tx, ty, reason)].
+    # tiles whose height was not measured (single tile row seen): the
+    # rectangle height comes from the crop edge or the square guess.
     height_unverified: List[Tuple[int, int]] = field(default_factory=list)
-    no_verdict: List[Tuple[int, int, str]] = field(default_factory=list)
     # tiles reported with the verdict of a PREFIX of the tile only:
     # {(tx, ty): reason}.  The colour of the verdict is unchanged; a GREEN
     # here certifies the blocks read, not the whole tile.
@@ -249,7 +248,8 @@ class ScanVerifyResult:
             "PBC Scan-Verify Report (blind re-anchoring)",
             "=" * 50,
             f"Beacon hits          : {self.hits}",
-            f"Recovered geometry   : tile {g.tile_w}x{g.tile_h}, "
+            f"Recovered geometry   : tile {g.tile_w}x{g.tile_h}"
+            f"{'' if g.tile_h_known else ' (height NOT measured: square guess)'}, "
             f"grid base at ({g.base_x},{g.base_y}) in crop frame",
             f"Whole tiles in crop  : {len(self.tiles)}",
             f"  GREEN  {c[TileStatus.GREEN]:>4}   YELLOW {c[TileStatus.YELLOW]:>4}   "
@@ -277,11 +277,6 @@ class ScanVerifyResult:
                 f"  note: tile height not established (single tile row "
                 f"seen) for [{det}]; height taken from the crop edge or "
                 f"the square guess, completeness unverified.")
-        if self.no_verdict:
-            det = ", ".join(f"({tx},{ty})" for tx, ty, _ in self.no_verdict)
-            lines.append(
-                f"  NO VERDICT: {len(self.no_verdict)} tile(s) [{det}] — "
-                f"tile height not established and candidates disagree.")
         if self.divergent:
             det = ", ".join(f"({tx},{ty}):{'/'.join(st)}"
                             for tx, ty, st in self.divergent)
@@ -324,27 +319,6 @@ def _try_tile(image, tx, ty, x0, y0, w, h, strict):
                       blocks=block_results, originator_id=first_oid)
 
 
-def _trim_foreign(tr, tx, ty, n_min):
-    """Drop, from the first CRC-valid block at index >= n_min that claims
-    another tile, that block and all after it; recompute the status."""
-    cut = None
-    for i, b in enumerate(tr.blocks):
-        # RED blocks are never cut: garbled coordinates are what a
-        # tampered block looks like; only CRC-valid foreign blocks are.
-        if i >= n_min and b.block is not None and \
-                b.status != BlockStatus.RED and \
-                (b.block.tile_x, b.block.tile_y) != (tx, ty):
-            cut = i
-            break
-    if cut is None:
-        return tr
-    blocks = tr.blocks[:cut]
-    return TileResult(tx=tr.tx, ty=tr.ty,
-                      status=_aggregate_tile_status(blocks),
-                      block_count=len(blocks), blocks=blocks,
-                      originator_id=tr.originator_id)
-
-
 def _incomplete_reason(image, tr, rect, geo) -> Optional[str]:
     """Prove, when possible, that `rect` covers only a prefix of the tile.
 
@@ -385,7 +359,26 @@ def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
     column/row absorb the remainder, so they are wider/taller) are handled by
     per-cluster width solving plus candidate rectangles extending to the crop
     boundary; a wrong candidate fails sync/CRC/genesis and can never yield a
-    false GREEN, so the best-scoring candidate is safe to keep.
+    false GREEN.
+
+    Verdict rule when candidates of one geometry (same origin and width, only
+    the height differs) disagree: the worst verdict wins (RED > YELLOW >
+    GREEN), because a truncated prefix of an edge tile reads GREEN where the
+    full tile reads RED.  Geometry hypotheses (other origin/width) compete on
+    parsed blocks first, since a wrong one can read RED by misalignment.
+    Rectangles taller than a nominal tile are only tried for the last tile row
+    and by at most `ty` rows (the compute_grid remainder bound).
+
+    LIMITS (A1 is narrower than "any alteration of the remainder rows"):
+    * a prefix that stops exactly at the crop's bottom edge cannot be
+      told from a complete tile;
+    * the remainder-row bound assumes fewer than 255 tile rows/columns
+      (compute_grid clamps there);
+    * if the crop cuts a further tile row that has no readable anchor, the
+      last-row rectangle may read part of it, misaligned (false RED
+      possible; not observed in the intact-image sweep of DELTAS.md);
+    * non-square tiles with a single visible tile row: height not measured
+      (height_unverified), and a GREEN may cover a prefix only.
     """
     hits = scan_hits(image)
     geo = solve_geometry(hits)
@@ -442,16 +435,29 @@ def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
                         scored.append((tr, rc))
                 if not scored:
                     continue
-                if len({t.status for t, _ in scored}) > 1:
-                    # geometry ambiguous and the verdicts differ: refuse
-                    result.no_verdict.append(
-                        (tx, ty, "tile height not established; candidate "
-                         "heights give different verdicts"))
-                    continue
-                tr, rc = max(scored, key=lambda tc: rank(tc[0])[1])
+                # candidates share origin and width and differ only in
+                # height: a prefix reads GREEN where the full tile reads RED,
+                # so the worst verdict wins (as for A1).
+                tr, rc = max(scored, key=lambda tc: (severity[tc[0].status],
+                                                     rank(tc[0])[1]))
                 result.tiles.append(tr)
                 result.height_unverified.append((tx, ty))
+                if len({t.status for t, _ in scored}) > 1:
+                    result.divergent.append(
+                        (tx, ty, sorted({t.status.name for t, _ in scored})))
+                why = _incomplete_reason(image, tr, rc, geo)
+                if why:
+                    result.incomplete[(tx, ty)] = why
                 continue
+
+            def tall_ok(ch):
+                """A rectangle taller than the nominal tile is legitimate
+                only for the real last tile row: the remainder rows of
+                compute_grid are < rows = ty + 1, so at most ty extra rows,
+                and the tile must be in the last row seen.  Anything taller
+                reads the tiles below, misaligned, and can fake a RED."""
+                return ch <= geo.tile_h or (ty == ty_max and
+                                            ch - geo.tile_h <= ty)
 
             candidates = [(x0, y0, geo.tile_w, geo.tile_h)]
             if cl:
@@ -465,13 +471,14 @@ def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
                     ex0 = ox.most_common(1)[0][0]
                     ey0 = oy.most_common(1)[0][0]
                     candidates.append((ex0, ey0, w_own, geo.tile_h))
-                    candidates.append((ex0, ey0, w_own, H - ey0))
+                    if tall_ok(H - ey0):
+                        candidates.append((ex0, ey0, w_own, H - ey0))
             # edge-row candidate: tile extends to the bottom of the crop
-            if y0 >= 0 and H - y0 > geo.tile_h:
+            if y0 >= 0 and H - y0 > geo.tile_h and tall_ok(H - y0):
                 candidates.append((x0, y0, geo.tile_w, H - y0))
             # edge corner
             if cl and y0 >= 0:
-                if w_own and H - y0 > geo.tile_h:
+                if w_own and H - y0 > geo.tile_h and tall_ok(H - y0):
                     candidates.append((x0, y0, w_own, H - y0))
 
             # A1: candidates that bear a verdict (at least one CRC-valid
@@ -496,14 +503,6 @@ def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
                                if r_[:3] == g)
                 g_best = max({r_[:3] for _, r_ in scored}, key=group_valid)
                 scored = [(t, r_) for t, r_ in scored if r_[:3] == g_best]
-                # A taller rectangle also reads the pixels below the tile,
-                # where the next tile row starts: those blocks claim another
-                # tile and must not colour this one (false YELLOW).  Blocks
-                # past the shortest rectangle that claim a different tile
-                # are cut.
-                n_min = min(t.block_count for t, _ in scored)
-                scored = [(_trim_foreign(t, tx, ty, n_min), r_)
-                          for t, r_ in scored]
                 tr, rc = max(scored, key=lambda tc: (severity[tc[0].status],
                                                      rank(tc[0])[1]))
                 if len({t.status for t, _ in scored}) > 1:

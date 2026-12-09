@@ -5,7 +5,7 @@ import numpy as np
 from pbc import OpCode, compute_grid
 from pbc.encoder import encode
 from pbc.decoder import verify, TileStatus
-from tools.scan_verify import scan_verify
+from tools.scan_verify import scan_verify, _try_tile, _incomplete_reason
 
 TS = 1_758_000_000
 
@@ -61,7 +61,6 @@ def test_nonsquare_tiles_single_row_strip_is_recovered_not_dropped():
     got = {(t.tx, t.ty): t.status for t in r.tiles}
     assert got == {(tx, 0): TileStatus.GREEN for tx in range(1, 5)}
     assert r.height_unverified          # said out loud, not silent
-    assert not r.no_verdict
 
 
 def test_nonsquare_strip_tamper_matches_aligned_verdict():
@@ -113,3 +112,107 @@ def test_prefix_whole_image_has_no_incomplete_tile():
 def test_prefix_complete_nonsquare_multirow_has_no_incomplete():
     enc = _enc(1024, 200, seed=3)
     assert not scan_verify(enc[:, 13:700]).incomplete
+
+
+# ---- review round: B1, B2, C1, C2, C3 ---------------------------------
+
+def test_b1_intact_image_never_gets_red_or_yellow():
+    # 512x450 intact: the old "down to the crop bottom" rectangle for tile
+    # row 0 read the tiles below, misaligned, and raised RED.
+    enc = _enc(512, 450, seed=1)
+    for crop in [(0, 0), (0, 13), (7, 13), (0, 40)]:
+        r = scan_verify(enc[crop[0]:, crop[1]:])
+        bad = [(t.tx, t.ty, t.status.name) for t in r.tiles
+               if t.status != TileStatus.GREEN]
+        assert not bad, (crop, bad)
+
+
+def test_b1_intact_random_images_and_crops_all_green():
+    rng = np.random.default_rng(11)
+    for i in range(12):
+        W = int(rng.integers(250, 700)); H = int(rng.integers(250, 600))
+        enc = _enc(W, H, seed=100 + i)
+        x = int(rng.integers(0, 40))
+        r = scan_verify(enc[:, x:])
+        assert all(t.status == TileStatus.GREEN for t in r.tiles), (W, H, x)
+
+
+def _tamper_foreign_tail(enc, W, H, with_garbage):
+    cols, rows, tw, th = compute_grid(W, H)
+    y0 = (rows - 1) * th
+    hl = H - y0
+    P = 86
+    n_min = (th * tw) // P
+    t = enc.copy()
+    dst = t[y0:, tw:2 * tw].reshape(-1, 3).copy()
+    src = enc[y0:, 2 * tw:3 * tw].reshape(-1, 3)
+    s = (n_min + 1) * P
+    dst[s:s + P] = src[s:s + P]            # valid block of the next tile
+    if with_garbage:
+        dst[s + P + 20:s + P + 60] ^= 1    # then an alteration
+    t[y0:, tw:2 * tw] = dst.reshape(hl, tw, 3)
+    return t
+
+
+def test_b2_foreign_block_copied_in_remainder_rows_does_not_hide_tamper():
+    W, H = 512, 450
+    enc = _enc(W, H, seed=1)
+    t = _tamper_foreign_tail(enc, W, H, with_garbage=True)
+    assert verify(t).tile_results[3][1].status == TileStatus.RED
+    r = scan_verify(t[7:, 13:])
+    assert _status(r.tiles, 1, 3) == TileStatus.RED
+    # copy alone: aligned verifier says not GREEN, so must the scan
+    t2 = _tamper_foreign_tail(enc, W, H, with_garbage=False)
+    assert verify(t2).tile_results[3][1].status != TileStatus.GREEN
+    assert _status(scan_verify(t2[7:, 13:]).tiles, 1, 3) != TileStatus.GREEN
+
+
+def test_c1_strip_tamper_read_red_by_full_rectangle_stays_red():
+    # 1086x170 -> tiles 135x170 (tile_h > tile_w), single tile row: height
+    # not measured.  Tamper in the last rows only the full rectangle reads.
+    W, H = 1086, 170
+    enc = _enc(W, H, seed=7)
+    cols, rows, tw, th = compute_grid(W, H)
+    assert (rows, tw, th) == (1, 135, 170)
+    t = enc.copy()
+    t[150, 2 * tw + 10:2 * tw + 60, :] ^= 1
+    assert verify(t).tile_results[0][2].status == TileStatus.RED
+    r = scan_verify(t[:, 13:700])
+    assert _status(r.tiles, 2, 0) == TileStatus.RED
+    assert (2, 0) in r.height_unverified
+    intact = scan_verify(enc[:, 13:700])
+    assert _status(intact.tiles, 2, 0) == TileStatus.GREEN
+
+
+def test_c2_proof_b_chain_continues_below_rectangle():
+    enc = _enc(1024, 300, seed=4)          # tiles 128x150, two rows
+    cols, rows, tw, th = compute_grid(1024, 300)
+    assert (tw, th) == (128, 150)
+    from tools.scan_verify import solve_geometry, scan_hits
+    geo = solve_geometry(scan_hits(enc))
+    short = (0, 0, tw, 120)                # prefix: 120 < 150 rows
+    tr = _try_tile(enc, 0, 0, *short, False)
+    assert tr.status == TileStatus.GREEN
+    geo.tile_h_known = False               # isolate proof (b) from proof (a)
+    why = _incomplete_reason(enc, tr, short, geo)
+    assert why and "chain continues" in why
+    full = (0, 0, tw, 150)
+    trf = _try_tile(enc, 0, 0, *full, False)
+    assert _incomplete_reason(enc, trf, full, geo) is None
+
+
+def test_c3_nonsquare_path_fills_incomplete_through_the_same_check():
+    # The unmeasured-height path now calls _incomplete_reason.  Proof (b)
+    # needs rows below the rectangle, and that path's rectangle reaches the
+    # crop's bottom edge, so nothing is provable there: a complete strip
+    # is unflagged, and a 106-row read of a 170-row tile stays GREEN and
+    # unflagged (documented limit, see DELTAS.md), reported through
+    # height_unverified only.
+    W, H = 1086, 170
+    enc = _enc(W, H, seed=7)
+    full = scan_verify(enc[:, 13:700])
+    assert not full.incomplete and full.height_unverified
+    cut = scan_verify(enc[:106, 13:700])
+    assert cut.tiles and cut.height_unverified
+    assert all(t.status == TileStatus.GREEN for t in cut.tiles)
+    assert "height NOT measured" in cut.summary()
