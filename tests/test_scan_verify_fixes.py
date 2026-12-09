@@ -5,7 +5,8 @@ import numpy as np
 from pbc import OpCode, compute_grid
 from pbc.encoder import encode
 from pbc.decoder import verify, TileStatus
-from tools.scan_verify import scan_verify, _try_tile, _incomplete_reason
+from tools.scan_verify import (scan_verify, scan_hits, _try_tile,
+                               _incomplete_reason)
 
 TS = 1_758_000_000
 
@@ -201,13 +202,12 @@ def test_c2_proof_b_chain_continues_below_rectangle():
     assert _incomplete_reason(enc, trf, full, geo) is None
 
 
-def test_c3_nonsquare_path_fills_incomplete_through_the_same_check():
-    # The unmeasured-height path now calls _incomplete_reason.  Proof (b)
-    # needs rows below the rectangle, and that path's rectangle reaches the
-    # crop's bottom edge, so nothing is provable there: a complete strip
-    # is unflagged, and a 106-row read of a 170-row tile stays GREEN and
-    # unflagged (documented limit, see DELTAS.md), reported through
-    # height_unverified only.
+def test_c3_documents_a_limit_it_does_not_prove_a_marking():
+    # LIMIT, NOT A FEATURE: this test documents that the unmeasured-height
+    # path cannot mark a prefix as incomplete.  Its rectangle reaches the
+    # crop's bottom edge, so proof (b) has no row below to read.  A
+    # 106-row read of a 170-row tile therefore stays GREEN and unflagged in
+    # `incomplete`; only `height_unverified` and the summary mention warn.
     W, H = 1086, 170
     enc = _enc(W, H, seed=7)
     full = scan_verify(enc[:, 13:700])
@@ -215,4 +215,41 @@ def test_c3_nonsquare_path_fills_incomplete_through_the_same_check():
     cut = scan_verify(enc[:106, 13:700])
     assert cut.tiles and cut.height_unverified
     assert all(t.status == TileStatus.GREEN for t in cut.tiles)
+    assert not cut.incomplete               # the limit itself
     assert "height NOT measured" in cut.summary()
+
+
+# ---- K1: each half of the tall-rectangle guard, separately -------------
+# tile 128x129 (1024x387): 128*129 = 192 * 86, so the first block of the
+# tile row below falls exactly on a block boundary of a taller rectangle.
+
+def test_k1_guard_half_ty_is_ty_max():
+    # Crop ends 1 row into tile row 2.  Tile row 1 (ty=1) is NOT the last
+    # row seen (row 2 has readable anchors, ty_max=2); extra=1 <= ty=1, so
+    # only `ty == ty_max` keeps the 130-row rectangle out.  Without it the
+    # rectangle reads the next tile's valid first block -> false YELLOW.
+    enc = _enc(1024, 387, seed=21)
+    assert compute_grid(1024, 387) == (8, 3, 128, 129)
+    r = scan_verify(enc[:259, 13:])
+    row1 = [t for t in r.tiles if t.ty == 1]
+    assert row1
+    assert all(t.status == TileStatus.GREEN for t in r.tiles)
+
+
+def test_k1_guard_half_extra_rows_le_ty():
+    # Crop ends 2 rows into tile row 2, whose first blocks are damaged so
+    # that row 2 has no readable anchor: ty_max=1 and tile row 1 is "last
+    # seen".  extra=2 > ty=1, so only the bound `extra <= ty` keeps the
+    # 131-row rectangle out.  Without it the damaged first block of the
+    # next tile is read and tile row 1 is falsely RED.
+    enc = _enc(1024, 387, seed=21)
+    t = enc.copy()
+    # damage every readable anchor of the 2 visible rows of tile row 2
+    # (flip one payload bit -> CRC fails, so it is no longer a hit)
+    for h in scan_hits(enc[:260, 13:]):
+        if h.tile_y == 2:
+            t[h.y, 13 + h.x + 10, 0] ^= 1
+    r = scan_verify(t[:260, 13:])
+    assert r.geometry.tile_h_known
+    assert max(h.tile_y for h in scan_hits(t[:260, 13:])) == 1   # ty_max=1
+    assert all(x.status == TileStatus.GREEN for x in r.tiles)
