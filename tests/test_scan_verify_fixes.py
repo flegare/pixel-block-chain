@@ -50,3 +50,36 @@ def test_a1_taller_candidate_does_not_colour_tile_with_next_row_blocks():
     r = scan_verify(enc[0:284, 14:])
     assert _status(r.tiles, 1, 0) == TileStatus.GREEN
     assert not r.divergent
+
+
+def test_nonsquare_tiles_single_row_strip_is_recovered_not_dropped():
+    # 1024x100 -> one row of 8 tiles of 128x100 (tile_h < tile_w)
+    W, H = 1024, 100
+    enc = _enc(W, H, seed=2)
+    assert compute_grid(W, H) == (8, 1, 128, 100)
+    r = scan_verify(enc[:, 13:700])
+    got = {(t.tx, t.ty): t.status for t in r.tiles}
+    assert got == {(tx, 0): TileStatus.GREEN for tx in range(1, 5)}
+    assert r.height_unverified          # said out loud, not silent
+    assert not r.no_verdict
+
+
+def test_nonsquare_strip_tamper_matches_aligned_verdict():
+    W, H = 1024, 100
+    enc = _enc(W, H, seed=2)
+    t = enc.copy()
+    t[50, 280:320, :] ^= 1              # inside tile column 2
+    aligned = verify(t).tile_results[0][2].status
+    assert aligned == TileStatus.RED
+    r = scan_verify(t[:, 13:700])
+    st = {(x.tx, x.ty): x.status for x in r.tiles}
+    assert st[(2, 0)] == aligned
+    assert st[(1, 0)] == TileStatus.GREEN
+
+
+def test_nonsquare_multirow_tiles_still_recovered():
+    W, H = 1024, 200                    # tiles 128x100, two rows
+    enc = _enc(W, H, seed=3)
+    r = scan_verify(enc[:, 13:700])
+    assert len(r.tiles) == 8 and all(t.status == TileStatus.GREEN for t in r.tiles)
+    assert not r.height_unverified

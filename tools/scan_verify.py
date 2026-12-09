@@ -108,6 +108,10 @@ class Geometry:
     base_x: int
     base_y: int
     votes: int
+    # False when tile_h could not be measured (no two tile rows with a
+    # common column among the anchors): tile_h is then only the square
+    # guess tile_h = tile_w, which is wrong for non-square tiles.
+    tile_h_known: bool = True
 
 
 def _solve_tile_width(cluster: List[Hit],
@@ -168,6 +172,7 @@ def solve_geometry(hits: List[Hit]) -> Optional[Geometry]:
                 d = y2 - y0
                 if d % (ty2 - ty) == 0 and d > 0:
                     h_votes[d // (ty2 - ty)] += 1
+    tile_h_known = bool(h_votes)
     tile_h = h_votes.most_common(1)[0][0] if h_votes else tile_w
 
     # 4) global base (origin of tile (0,0)) by consensus
@@ -179,7 +184,8 @@ def solve_geometry(hits: List[Hit]) -> Optional[Geometry]:
     base_y = by.most_common(1)[0][0]
     votes = sum(len(c) for c in clusters.values())
     return Geometry(tile_w=tile_w, tile_h=tile_h,
-                    base_x=base_x, base_y=base_y, votes=votes)
+                    base_x=base_x, base_y=base_y, votes=votes,
+                    tile_h_known=tile_h_known)
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +204,10 @@ class ScanVerifyResult:
     # tiles whose re-anchoring candidates disagreed: [(tx, ty, [statuses])];
     # the worst verdict was kept.
     divergent: List[Tuple[int, int, List[str]]] = field(default_factory=list)
+    # tiles for which NO verdict is given because the tile height could not
+    # be established and the candidate heights disagree: [(tx, ty, reason)].
+    height_unverified: List[Tuple[int, int]] = field(default_factory=list)
+    no_verdict: List[Tuple[int, int, str]] = field(default_factory=list)
     @property
     def counts(self):
         c = Counter(t.status for t in self.tiles)
@@ -246,6 +256,17 @@ class ScanVerifyResult:
                 f"cluster(s) inconsistent with the consensus grid [{det}] "
                 f"— possible rearrangement or collage; the fragment does "
                 f"NOT verify clean.")
+        if self.height_unverified:
+            det = ", ".join(f"({tx},{ty})" for tx, ty in self.height_unverified)
+            lines.append(
+                f"  note: tile height not established (single tile row "
+                f"seen) for [{det}]; height taken from the crop edge or "
+                f"the square guess, completeness unverified.")
+        if self.no_verdict:
+            det = ", ".join(f"({tx},{ty})" for tx, ty, _ in self.no_verdict)
+            lines.append(
+                f"  NO VERDICT: {len(self.no_verdict)} tile(s) [{det}] — "
+                f"tile height not established and candidates disagree.")
         if self.divergent:
             det = ", ".join(f"({tx},{ty}):{'/'.join(st)}"
                             for tx, ty, st in self.divergent)
@@ -348,6 +369,41 @@ def scan_verify(image: np.ndarray, strict: bool = False) -> ScanVerifyResult:
             y0 = geo.base_y + ty * geo.tile_h
             cl = clusters.get((tx, ty))
             w_own = _solve_tile_width(cl) if cl else None
+
+            if not geo.tile_h_known:
+                # tile_h was not measured (square guess only).  Non-square
+                # tiles make the square rectangle wrong, so the geometry of
+                # the tile comes from its own anchors and the candidate
+                # heights are: the square guess and "down to the crop edge".
+                if not cl:
+                    continue
+                w_t = w_own or geo.tile_w
+                ox = Counter(); oy = Counter()
+                for h_ in cl:
+                    off = PIXELS_PER_BLOCK * h_.block_index
+                    ox[h_.x - off % w_t] += 1
+                    oy[h_.y - off // w_t] += 1
+                ex0 = ox.most_common(1)[0][0]
+                ey0 = oy.most_common(1)[0][0]
+                heights = {w_t, H - ey0} if ey0 >= 0 else set()
+                rects = [(ex0, ey0, w_t, hh) for hh in sorted(heights)]
+                scored = []
+                for rc in rects:
+                    tr = _try_tile(image, tx, ty, *rc, strict)
+                    if tr is not None and rank(tr)[1] > 0:
+                        scored.append((tr, rc))
+                if not scored:
+                    continue
+                if len({t.status for t, _ in scored}) > 1:
+                    # geometry ambiguous and the verdicts differ: refuse
+                    result.no_verdict.append(
+                        (tx, ty, "tile height not established; candidate "
+                         "heights give different verdicts"))
+                    continue
+                tr, rc = max(scored, key=lambda tc: rank(tc[0])[1])
+                result.tiles.append(tr)
+                result.height_unverified.append((tx, ty))
+                continue
 
             candidates = [(x0, y0, geo.tile_w, geo.tile_h)]
             if cl:
